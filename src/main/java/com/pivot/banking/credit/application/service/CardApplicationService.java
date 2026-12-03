@@ -157,10 +157,22 @@ public class CardApplicationService
     return findById(command.cardId()).flatMap(card -> applyOperation(card, command, true));
   }
 
-  /** Pays part of the used credit of the card. */
+  /** Pays part of the used credit of the card for its authenticated payer. */
   @Override
   public Single<MovementReceipt> pay(OperationCommand command) {
-    return findById(command.cardId()).flatMap(card -> applyOperation(card, command, false));
+    if (command.payerCustomerId() == null) {
+      return Single.error(new BusinessRuleViolationException("Payer customer id is required"));
+    }
+    return customers
+        .findById(command.payerCustomerId(), command.correlationId())
+        .flatMap(
+            payer -> {
+              if (!payer.active()) {
+                return Single.error(new BusinessRuleViolationException("Payer must be active"));
+              }
+              return findById(command.cardId())
+                  .flatMap(card -> applyOperation(card, command, false));
+            });
   }
 
   private Single<MovementReceipt> applyOperation(

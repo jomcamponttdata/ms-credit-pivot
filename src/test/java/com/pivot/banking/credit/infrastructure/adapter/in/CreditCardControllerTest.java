@@ -1,8 +1,10 @@
 package com.pivot.banking.credit.infrastructure.adapter.in;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -36,7 +38,10 @@ import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import reactor.core.publisher.Mono;
 
 @ExtendWith(MockitoExtension.class)
 class CreditCardControllerTest {
@@ -184,9 +189,10 @@ class CreditCardControllerTest {
   }
 
   @Test
-  void chargesAndPaysCard() {
+  void chargesAndPaysCardForGatewayPayer() {
     // Arrange
     UUID id = UUID.randomUUID();
+    UUID payerId = UUID.randomUUID();
     var chargeReceipt =
         new MovementReceipt(
             "movement-1",
@@ -215,6 +221,7 @@ class CreditCardControllerTest {
         webTestClient
             .post()
             .uri(URI + "/{id}/payments", id)
+            .header("X-Customer-Id", payerId.toString())
             .contentType(MediaType.APPLICATION_JSON)
             .bodyValue("{\"amount\":50.00,\"currency\":\"PEN\"}")
             .exchange();
@@ -225,7 +232,77 @@ class CreditCardControllerTest {
     var captor = ArgumentCaptor.forClass(OperationCommand.class);
     verify(chargeCard).charge(captor.capture());
     assertEquals("card-charge-1", captor.getValue().correlationId());
-    verify(payCard).pay(any(OperationCommand.class));
+    var paymentCaptor = ArgumentCaptor.forClass(OperationCommand.class);
+    verify(payCard).pay(paymentCaptor.capture());
+    assertEquals(payerId, paymentCaptor.getValue().payerCustomerId());
+  }
+
+  @Test
+  void rejectsCardPaymentWithoutPayerHeader() {
+    // Arrange
+    UUID id = UUID.randomUUID();
+
+    // Act
+    var response =
+        webTestClient
+            .post()
+            .uri(URI + "/{id}/payments", id)
+            .contentType(MediaType.APPLICATION_JSON)
+            .bodyValue("{\"amount\":50.00,\"currency\":\"PEN\"}")
+            .exchange();
+
+    // Assert
+    response.expectStatus().isBadRequest();
+    verify(payCard, never()).pay(any());
+  }
+
+  @Test
+  void rejectsCardPaymentWithMalformedPayerHeader() {
+    // Arrange
+    UUID id = UUID.randomUUID();
+
+    // Act
+    var response =
+        webTestClient
+            .post()
+            .uri(URI + "/{id}/payments", id)
+            .header("X-Customer-Id", "not-a-uuid")
+            .contentType(MediaType.APPLICATION_JSON)
+            .bodyValue("{\"amount\":50.00,\"currency\":\"PEN\"}")
+            .exchange();
+
+    // Assert
+    response.expectStatus().isBadRequest();
+    verify(payCard, never()).pay(any());
+  }
+
+  @Test
+  void parsesCardPayerHeaderFromExchangeAndRejectsInvalidValues() {
+    // Arrange
+    UUID id = UUID.randomUUID();
+    UUID payerId = UUID.randomUUID();
+    var valid =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post(URI + "/" + id + "/payments")
+                .header("X-Customer-Id", payerId.toString()));
+    var missing =
+        MockServerWebExchange.from(MockServerHttpRequest.post(URI + "/" + id + "/payments"));
+    var malformed =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post(URI + "/" + id + "/payments")
+                .header("X-Customer-Id", "invalid"));
+
+    // Act
+    var parsed = controller.payCreditCard(id, Mono.empty(), valid);
+
+    // Assert
+    reactor.test.StepVerifier.create(parsed).verifyComplete();
+    assertThrows(
+        IllegalArgumentException.class, () -> controller.payCreditCard(id, Mono.empty(), missing));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> controller.payCreditCard(id, Mono.empty(), malformed));
+    verify(payCard, never()).pay(any());
   }
 
   @Test

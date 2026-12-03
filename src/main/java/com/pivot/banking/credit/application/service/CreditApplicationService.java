@@ -6,8 +6,10 @@ import com.pivot.banking.credit.application.port.in.CreditUseCases.DeleteCredit;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.GetCredits;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.OperationCommand;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.PayCredit;
+import com.pivot.banking.credit.application.port.in.CreditUseCases.ScanOverdueCredits;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.UpdateCredit;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.UpdateCreditCommand;
+import com.pivot.banking.credit.application.port.out.CreditEventPublisher;
 import com.pivot.banking.credit.application.port.out.CreditRepositoryPort;
 import com.pivot.banking.credit.application.port.out.CustomerGateway;
 import com.pivot.banking.credit.application.port.out.MovementGateway;
@@ -19,6 +21,8 @@ import com.pivot.banking.credit.domain.CustomerType;
 import com.pivot.banking.credit.domain.Money;
 import com.pivot.banking.credit.domain.MovementReceipt;
 import com.pivot.banking.credit.domain.MovementType;
+import com.pivot.banking.credit.domain.OverdueEvent;
+import com.pivot.banking.credit.domain.OverduePolicy;
 import com.pivot.banking.credit.domain.ProductType;
 import com.pivot.banking.credit.domain.exception.BusinessRuleViolationException;
 import com.pivot.banking.credit.domain.exception.DownstreamServiceException;
@@ -29,32 +33,49 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Maybe;
 import io.reactivex.rxjava3.core.Single;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-/** Coordinates credit CRUD, balances and payments. */
+/** Coordinates credit CRUD, balances, payments and overdue detection. */
 @Service
 public class CreditApplicationService
-    implements CreateCredit, GetCredits, UpdateCredit, DeleteCredit, PayCredit {
+    implements CreateCredit, GetCredits, UpdateCredit, DeleteCredit, PayCredit,
+        ScanOverdueCredits {
 
   private final CreditRepositoryPort repository;
   private final CustomerGateway customers;
   private final MovementGateway movements;
   private final CreditEligibilityPolicyFactory policies;
+  private final CreditEventPublisher events;
+  private final OverduePolicy overduePolicy;
+  private final int paymentTermDays;
   private final int maxPageSize;
 
-  /** Creates the service with its persistence port, gateways and policy factory. */
+  /**
+   * Creates the service with its ports, gateways and configured policy thresholds.
+   *
+   * <p>The grace period and payment term come from Config Server so they can be tuned without a
+   * deployment.
+   */
   public CreditApplicationService(
       CreditRepositoryPort repository,
       CustomerGateway customers,
       MovementGateway movements,
       CreditEligibilityPolicyFactory policies,
-      @Value("${credit.pagination.max-size:100}") int maxPageSize) {
+      CreditEventPublisher events,
+      @Value("${credit.pagination.max-size:100}") int maxPageSize,
+      @Value("${credit.overdue.grace-days:30}") int graceDays,
+      @Value("${credit.payment-term-days:30}") int paymentTermDays) {
     this.repository = repository;
     this.customers = customers;
     this.movements = movements;
     this.policies = policies;
+    this.events = events;
+    this.overduePolicy = new OverduePolicy(graceDays);
+    this.paymentTermDays = paymentTermDays;
     this.maxPageSize = maxPageSize;
   }
 
@@ -69,6 +90,7 @@ public class CreditApplicationService
           new BusinessRuleViolationException(
               "Customer, type, amount and a non-negative interest rate are required"));
     }
+    Instant now = Instant.now();
     return customers
         .findById(command.customerId(), command.correlationId())
         .flatMap(
@@ -79,8 +101,16 @@ public class CreditApplicationService
                   .toList()
                   .flatMap(
                       existing -> {
+                        boolean hasOverdueDebt =
+                            existing.stream()
+                                .anyMatch(credit -> overduePolicy.isOverdue(credit, now));
+                        if (hasOverdueDebt) {
+                          return Single.<Credit>error(
+                              new BusinessRuleViolationException(
+                                  "A customer with overdue debt cannot acquire a credit product"));
+                        }
                         policies.get(customer.customerType()).validate(customer, existing);
-                        return repository.save(candidate(command));
+                        return repository.save(candidate(command, now));
                       });
             });
   }
@@ -142,7 +172,8 @@ public class CreditApplicationService
                       command.interestRate(),
                       credit.status(),
                       credit.version(),
-                      credit.createdAt());
+                      credit.createdAt(),
+                      credit.dueDate());
               return repository.save(updated);
             });
   }
@@ -153,14 +184,44 @@ public class CreditApplicationService
     return findById(creditId).flatMapCompletable(repository::delete);
   }
 
-  /** Pays a credit and registers the corresponding movement. */
+  /** Pays a credit for its authenticated payer and registers the corresponding movement. */
   @Override
   public Single<MovementReceipt> pay(OperationCommand command) {
     if (command.amount() == null || command.amount().amount().signum() <= 0) {
       return Single.error(
           new BusinessRuleViolationException("Payment amount must be greater than zero"));
     }
-    return findById(command.creditId()).flatMap(original -> applyPayment(original, command));
+    if (command.payerCustomerId() == null) {
+      return Single.error(new BusinessRuleViolationException("Payer customer id is required"));
+    }
+    return customers
+        .findById(command.payerCustomerId(), command.correlationId())
+        .flatMap(
+            payer -> {
+              if (!payer.active()) {
+                return Single.error(new BusinessRuleViolationException("Payer must be active"));
+              }
+              return findById(command.creditId())
+                  .flatMap(original -> applyPayment(original, command));
+            });
+  }
+
+  /** Finds overdue credits across all pages, publishes their events and returns them. */
+  @Override
+  public Single<List<OverdueEvent>> scanOverdueCredits() {
+    Instant now = Instant.now();
+    return allCredits(0)
+        .filter(credit -> overduePolicy.isOverdue(credit, now))
+        .map(
+            credit ->
+                new OverdueEvent(
+                    credit.customerId(),
+                    credit.id(),
+                    credit.outstandingBalance(),
+                    credit.dueDate(),
+                    now))
+        .toList()
+        .flatMap(events -> publishAll(events).andThen(Single.just(events)));
   }
 
   private Single<MovementReceipt> applyPayment(Credit original, OperationCommand command) {
@@ -209,6 +270,22 @@ public class CreditApplicationService
             });
   }
 
+  private Flowable<Credit> allCredits(int page) {
+    return repository
+        .findAll(new CreditFilter(null), page, maxPageSize)
+        .toList()
+        .toFlowable()
+        .flatMap(
+            credits ->
+                credits.size() < maxPageSize
+                    ? Flowable.fromIterable(credits)
+                    : Flowable.fromIterable(credits).concatWith(allCredits(page + 1)));
+  }
+
+  private Completable publishAll(List<OverdueEvent> eventList) {
+    return Completable.concat(eventList.stream().map(events::publishOverdue).toList());
+  }
+
   private void validateCustomer(
       com.pivot.banking.credit.domain.CustomerSnapshot customer,
       com.pivot.banking.credit.domain.CreditType type) {
@@ -221,7 +298,7 @@ public class CreditApplicationService
     }
   }
 
-  private Credit candidate(CreateCreditCommand command) {
+  private Credit candidate(CreateCreditCommand command, Instant now) {
     return new Credit(
         UUID.randomUUID(),
         command.customerId(),
@@ -231,6 +308,7 @@ public class CreditApplicationService
         command.interestRate(),
         CreditStatus.ACTIVE,
         null,
-        Instant.now());
+        now,
+        now.plus(paymentTermDays, ChronoUnit.DAYS));
   }
 }

@@ -160,10 +160,22 @@ paths:
       operationId: payCredit
       summary: Pay a credit
       description: |
-        The payment cannot exceed the outstanding balance. The movement is registered in
-        ms-transaction. If registration definitively fails, ms-credit attempts to
-        compensate its local update and returns 503. A timeout has an ambiguous outcome because
-        the movement may already have been persisted and requires reconciliation.
+        Any authenticated customer can pay this credit, including a customer who does not own it.
+        The payer is identified only by the X-Customer-Id header injected by the API gateway from
+        the JWT customer_id claim; a client-supplied value is overwritten or stripped by the
+        gateway. The payer must exist and be ACTIVE, but ownership of the credit and a matching
+        customer type are not required. The payment cannot exceed the outstanding balance. The
+        movement is registered in ms-transaction. If registration definitively fails, ms-credit
+        attempts to compensate its local update and returns 503. A timeout has an ambiguous
+        outcome because the movement may already have been persisted and requires reconciliation.
+      parameters:
+        - name: X-Customer-Id
+          in: header
+          required: true
+          description: Authenticated payer injected by the gateway
+          schema:
+            type: string
+            format: uuid
       requestBody:
         required: true
         content:
@@ -189,6 +201,27 @@ paths:
           $ref: '#/components/responses/Conflict'
         '422':
           $ref: '#/components/responses/BusinessRuleViolation'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/v1/credits/overdue-scan:
+    post:
+      tags: [Credits]
+      operationId: scanOverdueCredits
+      summary: Detect overdue credits and publish their events
+      description: |
+        Scans all credits, applies the configured grace period and publishes one event per
+        overdue credit to the banking.credit.overdue.v1 destination.
+      responses:
+        '200':
+          description: Overdue credits found
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/OverdueEvent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
   /api/v1/credit-cards:
@@ -359,6 +392,23 @@ paths:
       tags: [Credit Cards]
       operationId: payCreditCard
       summary: Pay a credit card
+      description: |
+        Any authenticated customer can pay this credit card, including a customer who does not
+        own it. The payer is identified only by the X-Customer-Id header injected by the API
+        gateway from the JWT customer_id claim; a client-supplied value is overwritten or
+        stripped by the gateway. The payer must exist and be ACTIVE, but ownership of the card
+        and a matching customer type are not required. The movement is registered in
+        ms-transaction. If registration definitively fails, ms-credit attempts to compensate its
+        local update and returns 503. A timeout has an ambiguous outcome because the movement
+        may already have been persisted and requires reconciliation.
+      parameters:
+        - name: X-Customer-Id
+          in: header
+          required: true
+          description: Authenticated payer injected by the gateway
+          schema:
+            type: string
+            format: uuid
       requestBody:
         required: true
         content:
@@ -623,6 +673,26 @@ components:
           $ref: '#/components/schemas/Amount'
         currency:
           $ref: '#/components/schemas/Currency'
+    OverdueEvent:
+      type: object
+      required: [customerId, creditId, amount, currency, dueDate, detectedAt]
+      properties:
+        customerId:
+          type: string
+          format: uuid
+        creditId:
+          type: string
+          format: uuid
+        amount:
+          $ref: '#/components/schemas/Amount'
+        currency:
+          $ref: '#/components/schemas/Currency'
+        dueDate:
+          type: string
+          format: date-time
+        detectedAt:
+          type: string
+          format: date-time
     Problem:
       type: object
       description: RFC 7807 problem details

@@ -237,11 +237,14 @@ class CardApplicationServiceTest {
   }
 
   @Test
-  void paysUsedCreditAndRegistersMovement() {
+  void paysUsedCreditForActiveThirdPartyPayerAndRegistersMovement() {
     // Arrange
     CreditCard card = card();
+    UUID payerId = UUID.randomUUID();
     Money amount = new Money(new BigDecimal("200.00"), "PEN");
     var receipt = new MovementReceipt("movement-2", MovementType.PAYMENT, amount, Instant.now());
+    when(customers.findById(eq(payerId), nullable(String.class)))
+        .thenReturn(Single.just(new CustomerSnapshot(payerId, CustomerType.BUSINESS, true)));
     when(repository.findById(card.id())).thenReturn(Maybe.just(card));
     when(repository.save(any(CreditCard.class)))
         .thenAnswer(invocation -> Single.just(invocation.getArgument(0)));
@@ -249,16 +252,55 @@ class CardApplicationServiceTest {
         .thenReturn(Single.just(receipt));
 
     // Act
-    var result = service.pay(new OperationCommand(card.id(), amount, "Payment"));
+    var result = service.pay(new OperationCommand(card.id(), amount, "Payment", null, payerId));
 
     // Assert
     result.test().assertValue(receipt).assertComplete();
+    verify(customers).findById(payerId, null);
+  }
+
+  @Test
+  void rejectsPaymentWithoutPayer() {
+    // Arrange
+    CreditCard card = card();
+    Money amount = new Money(new BigDecimal("100.00"), "PEN");
+
+    // Act
+    var result = service.pay(new OperationCommand(card.id(), amount, "Payment"));
+
+    // Assert
+    result.test().assertError(BusinessRuleViolationException.class);
+    verify(customers, never()).findById(any(), nullable(String.class));
+    verify(repository, never()).findById(any());
+  }
+
+  @Test
+  void rejectsPaymentForInactivePayerWithoutTouchingCard() {
+    // Arrange
+    CreditCard card = card();
+    UUID payerId = UUID.randomUUID();
+    when(customers.findById(eq(payerId), nullable(String.class)))
+        .thenReturn(Single.just(new CustomerSnapshot(payerId, CustomerType.PERSONAL, false)));
+
+    // Act
+    var result =
+        service.pay(
+            new OperationCommand(
+                card.id(), new Money(new BigDecimal("100.00"), "PEN"), "Payment", null, payerId));
+
+    // Assert
+    result.test().assertError(BusinessRuleViolationException.class);
+    verify(repository, never()).findById(any());
+    verify(repository, never()).save(any(CreditCard.class));
   }
 
   @Test
   void rejectsInvalidCardOperations() {
     // Arrange
     CreditCard card = card();
+    UUID payerId = UUID.randomUUID();
+    when(customers.findById(eq(payerId), nullable(String.class)))
+        .thenReturn(Single.just(new CustomerSnapshot(payerId, CustomerType.PERSONAL, true)));
     when(repository.findById(card.id())).thenReturn(Maybe.just(card));
 
     // Act
@@ -267,7 +309,8 @@ class CardApplicationServiceTest {
             new OperationCommand(card.id(), new Money(new BigDecimal("5001.00"), "PEN"), null));
     var overPayment =
         service.pay(
-            new OperationCommand(card.id(), new Money(new BigDecimal("1001.00"), "PEN"), null));
+            new OperationCommand(
+                card.id(), new Money(new BigDecimal("1001.00"), "PEN"), null, null, payerId));
     var invalidAmount =
         service.charge(
             new OperationCommand(card.id(), new Money(new BigDecimal("0.00"), "PEN"), null));
@@ -316,7 +359,10 @@ class CardApplicationServiceTest {
             new Money(new BigDecimal("4000.00"), "PEN"),
             0L,
             Instant.now());
+    UUID payerId = UUID.randomUUID();
     Money amount = new Money(new BigDecimal("100.00"), "PEN");
+    when(customers.findById(eq(payerId), nullable(String.class)))
+        .thenReturn(Single.just(new CustomerSnapshot(payerId, CustomerType.PERSONAL, true)));
     when(repository.findById(usedCard.id())).thenReturn(Maybe.just(usedCard));
     when(repository.save(any(CreditCard.class)))
         .thenReturn(Single.just(usedCard.withVersion(1L)))
@@ -325,7 +371,7 @@ class CardApplicationServiceTest {
         .thenReturn(Single.error(new DownstreamServiceException("Rejected", false, null)));
 
     // Act
-    var result = service.pay(new OperationCommand(usedCard.id(), amount, null));
+    var result = service.pay(new OperationCommand(usedCard.id(), amount, null, null, payerId));
 
     // Assert
     result.test().assertError(DownstreamServiceException.class);

@@ -110,6 +110,18 @@ public class CreditRestMapper {
         balance.balance().currency());
   }
 
+  /** Converts an overdue domain event to its REST representation. */
+  public com.pivot.banking.credit.adapter.in.dto.OverdueEvent toOverdueEventResponse(
+      com.pivot.banking.credit.domain.OverdueEvent event) {
+    return new com.pivot.banking.credit.adapter.in.dto.OverdueEvent(
+        event.customerId(),
+        event.creditId(),
+        event.outstandingBalance().amount(),
+        event.outstandingBalance().currency(),
+        OffsetDateTime.ofInstant(event.dueDate(), ZoneOffset.UTC),
+        OffsetDateTime.ofInstant(event.detectedAt(), ZoneOffset.UTC));
+  }
+
   /** Converts a movement receipt to its REST representation. */
   public com.pivot.banking.credit.adapter.in.dto.MovementReceipt toMovementResponse(
       com.pivot.banking.credit.domain.MovementReceipt receipt) {

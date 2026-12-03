@@ -33,6 +33,7 @@ public class CreditEntity {
   private String status;
   @Version private Long version;
   private Instant createdAt;
+  private Instant dueDate;
 
   /** Converts a domain credit to its relational row. */
   public static CreditEntity fromDomain(Credit credit) {
@@ -46,7 +47,8 @@ public class CreditEntity {
         credit.interestRate(),
         credit.status().name(),
         credit.version(),
-        credit.createdAt());
+        credit.createdAt(),
+        credit.dueDate());
   }
 
   /** Rebuilds the domain credit from its relational row. */
@@ -60,6 +62,7 @@ public class CreditEntity {
         interestRate,
         CreditStatus.valueOf(status),
         version,
-        createdAt);
+        createdAt,
+        dueDate);
   }
 }

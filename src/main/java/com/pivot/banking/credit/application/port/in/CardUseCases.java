@@ -28,11 +28,19 @@ public final class CardUseCases {
   /** Editable card fields. */
   public record UpdateCardCommand(BigDecimal creditLimit) {}
 
-  /** Data required by a card charge or payment. */
+  /** Data required by a card charge or payment, including the authenticated third-party payer. */
   public record OperationCommand(
-      UUID cardId, Money amount, String description, String correlationId) {
+      UUID cardId,
+      Money amount,
+      String description,
+      String correlationId,
+      UUID payerCustomerId) {
+    public OperationCommand(UUID cardId, Money amount, String description, String correlationId) {
+      this(cardId, amount, description, correlationId, null);
+    }
+
     public OperationCommand(UUID cardId, Money amount, String description) {
-      this(cardId, amount, description, null);
+      this(cardId, amount, description, null, null);
     }
   }
 

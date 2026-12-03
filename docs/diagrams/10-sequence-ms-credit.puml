@@ -1,5 +1,5 @@
-@startuml 10-sequence-credit-service
-title credit-service - Diagrama de secuencia
+@startuml 10-sequence-ms-credit
+title ms-credit - Diagrama de secuencia
 
 skinparam shadowing false
 skinparam sequenceMessageAlign center
@@ -12,8 +12,8 @@ participant "CustomerGateway /\nWebClientCustomerGateway" as CustomerGw
 participant "Repositorios de crédito y tarjeta\n+ adaptadores R2DBC" as Repo
 participant "MovementGateway\n+ WebClientMovementGateway" as MovementGw
 database "PostgreSQL\ncredit_db" as DB
-participant "customer-service" as CustomerSvc
-participant "transaction-service" as TransactionSvc
+participant "ms-customer" as CustomerSvc
+participant "ms-transaction" as TransactionSvc
 participant "CorrelationIdWebFilter\n(WebFilter, prioridad máxima)" as Correlation
 
 note over Controller, MovementGw
@@ -429,6 +429,43 @@ else tarjeta existente
 end
 note over Controller, User
   Solicitud inválida: 400 Bad Request.
+end note
+
+
+== Parte III: deuda vencida y pago por tercero ==
+
+queue "Kafka\n(event bus)" as Kafka
+participant "Keycloak / Gateway\nX-Customer-Id" as Idp
+
+note over Idp, Service
+  El pagador NO se toma del body: el Gateway inyecta
+  X-Customer-Id desde el claim customer_id del JWT.
+  Roles: CUSTOMER / ADMIN; overdue-scan solo ADMIN.
+end note
+
+User -> Idp : JWT (customer_id)
+Idp -> Controller : REST + X-Customer-Id
+alt POST /api/v1/credits/overdue-scan (ADMIN)
+  Service -> DB : busca credits con dueDate vencido
+  Service -> Kafka : banking.credit.overdue.v1 (OverdueEvent)
+  Controller --> User : 200/204
+else POST pago de credito/tarjeta por tercero
+  Service -> CustomerGw : findById(payer desde X-Customer-Id)
+  alt pagador inactivo
+    Service --> Controller : 422 BusinessRuleViolationException
+  else pagador activo
+    Service -> Repo : save(concompensacion optimista)
+    Service -> MovementGw : register(..., correlationId)
+    alt fallo confirmado
+      Service -> Repo : compensatePayment / rollback
+    else exito
+      Service --> Controller : 201 PaymentReceipt
+    end
+  end
+end
+note over Service, Kafka
+  La publicacion de eventos usa StreamBridge.send()
+  en Schedulers.boundedElastic().
 end note
 
 @enduml

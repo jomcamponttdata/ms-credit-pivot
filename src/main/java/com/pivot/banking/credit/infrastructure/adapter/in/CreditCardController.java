@@ -30,6 +30,8 @@ import reactor.core.publisher.Mono;
 @Controller
 public class CreditCardController implements CreditCardsApi {
 
+  private static final String PAYER_ID_HEADER = "X-Customer-Id";
+
   private final CreateCard createCard;
   private final GetCards getCards;
   private final UpdateCard updateCard;
@@ -143,10 +145,25 @@ public class CreditCardController implements CreditCardsApi {
         .map(ResponseEntity::ok);
   }
 
-  /** Pays part of the used credit of a card. */
+  /**
+   * Pays part of the used credit of a card with the payer identifier bound by the contract.
+   *
+   * <p>The trusted value is read from the exchange because the gateway overwrites any
+   * client-supplied value of this header.
+   */
   @Override
   public Mono<ResponseEntity<MovementReceipt>> payCreditCard(
+      UUID cardId,
+      UUID payerId,
+      Mono<OperationRequest> request,
+      ServerWebExchange exchange) {
+    return payCreditCard(cardId, request, exchange);
+  }
+
+  /** Pays part of the used credit of a card and returns the movement receipt. */
+  public Mono<ResponseEntity<MovementReceipt>> payCreditCard(
       UUID cardId, Mono<OperationRequest> request, ServerWebExchange exchange) {
+    UUID payerCustomerId = payerCustomerId(exchange);
     return request
         .flatMap(
             body ->
@@ -156,7 +173,8 @@ public class CreditCardController implements CreditCardsApi {
                             cardId,
                             mapper.toAmount(body),
                             body.getDescription(),
-                            correlationId(exchange)))))
+                            correlationId(exchange),
+                            payerCustomerId))))
         .map(mapper::toMovementResponse)
         .map(
             receipt ->
@@ -187,5 +205,17 @@ public class CreditCardController implements CreditCardsApi {
     return responseHeader != null
         ? responseHeader
         : exchange.getRequest().getHeaders().getFirst("X-Correlation-ID");
+  }
+
+  private UUID payerCustomerId(ServerWebExchange exchange) {
+    String header = exchange.getRequest().getHeaders().getFirst(PAYER_ID_HEADER);
+    if (header == null || header.isBlank()) {
+      throw new IllegalArgumentException("X-Customer-Id header is required");
+    }
+    try {
+      return UUID.fromString(header);
+    } catch (IllegalArgumentException failure) {
+      throw new IllegalArgumentException("X-Customer-Id header must be a UUID", failure);
+    }
   }
 }
