@@ -4,7 +4,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.UUID;
 
-/** Credit aggregate with its outstanding balance and optimistic version. */
+/** Credit aggregate with its outstanding balance, due date and optimistic version. */
 public record Credit(
     UUID id,
     UUID customerId,
@@ -14,7 +14,36 @@ public record Credit(
     BigDecimal interestRate,
     CreditStatus status,
     Long version,
-    Instant createdAt) {
+    Instant createdAt,
+    Instant dueDate) {
+
+  /**
+   * Creates a legacy credit whose due date equals its creation time.
+   *
+   * <p>Kept for callers that predate due-date tracking.
+   */
+  public Credit(
+      UUID id,
+      UUID customerId,
+      CreditType creditType,
+      Money approvedAmount,
+      Money outstandingBalance,
+      BigDecimal interestRate,
+      CreditStatus status,
+      Long version,
+      Instant createdAt) {
+    this(
+        id,
+        customerId,
+        creditType,
+        approvedAmount,
+        outstandingBalance,
+        interestRate,
+        status,
+        version,
+        createdAt,
+        createdAt);
+  }
 
   /** Creates a credit after enforcing its currency and amount invariants. */
   public Credit {
@@ -52,7 +81,8 @@ public record Credit(
         interestRate,
         remaining.amount().signum() == 0 ? CreditStatus.PAID_OFF : CreditStatus.ACTIVE,
         version,
-        createdAt);
+        createdAt,
+        dueDate);
   }
 
   /** Restores the balance after a confirmed movement failure. */
@@ -66,7 +96,8 @@ public record Credit(
         interestRate,
         CreditStatus.ACTIVE,
         version,
-        createdAt);
+        createdAt,
+        dueDate);
   }
 
   /** Returns a copy carrying the persistence version. */
@@ -80,6 +111,7 @@ public record Credit(
         interestRate,
         status,
         updatedVersion,
-        createdAt);
+        createdAt,
+        dueDate);
   }
 }

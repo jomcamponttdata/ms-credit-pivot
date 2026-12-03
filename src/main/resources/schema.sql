@@ -39,3 +39,7 @@ CREATE TABLE IF NOT EXISTS credit_cards (
 
 CREATE INDEX IF NOT EXISTS ix_cards_customer ON credit_cards (customer_id);
 CREATE INDEX IF NOT EXISTS ix_cards_created_id ON credit_cards (created_at, id);
+
+-- Runs on every startup; legacy rows fall back to created_at in the domain overload.
+ALTER TABLE credits
+    ADD COLUMN IF NOT EXISTS due_date TIMESTAMPTZ;

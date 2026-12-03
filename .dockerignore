@@ -1,0 +1,12 @@
+.git
+.github
+.mvn
+mvnw
+mvnw.cmd
+*.md
+target/classes
+target/generated-sources
+target/surefire-reports
+target/site
+target/failsafe-reports
+*.log

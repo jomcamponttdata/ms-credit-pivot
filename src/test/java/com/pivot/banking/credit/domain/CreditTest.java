@@ -194,6 +194,36 @@ class CreditTest {
     assertEquals(10, exceptions.size());
   }
 
+  @Test
+  void carriesDueDateThroughPaymentsAndVersioning() {
+    // Arrange
+    Instant dueDate = Instant.parse("2026-02-01T00:00:00Z");
+    Credit credit =
+        new Credit(
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            CreditType.PERSONAL,
+            new Money(new BigDecimal("200.00"), "PEN"),
+            new Money(new BigDecimal("100.00"), "PEN"),
+            null,
+            CreditStatus.ACTIVE,
+            0L,
+            Instant.parse("2026-01-01T00:00:00Z"),
+            dueDate);
+
+    // Act
+    Credit paid = credit.pay(new Money(new BigDecimal("50.00"), "PEN"));
+    Credit compensated = credit.compensatePayment(new Money(new BigDecimal("50.00"), "PEN"));
+    Credit versioned = credit.withVersion(7L);
+    Credit legacy = credit(new BigDecimal("200.00"), new BigDecimal("100.00"));
+
+    // Assert
+    assertEquals(dueDate, paid.dueDate());
+    assertEquals(dueDate, compensated.dueDate());
+    assertEquals(dueDate, versioned.dueDate());
+    assertEquals(legacy.createdAt(), legacy.dueDate());
+  }
+
   private Credit credit(BigDecimal approved, BigDecimal outstanding) {
     return new Credit(
         UUID.randomUUID(),

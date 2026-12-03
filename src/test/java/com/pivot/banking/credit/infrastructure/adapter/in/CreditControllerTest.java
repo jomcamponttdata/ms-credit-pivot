@@ -1,6 +1,7 @@
 package com.pivot.banking.credit.infrastructure.adapter.in;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -13,6 +14,7 @@ import com.pivot.banking.credit.application.port.in.CreditUseCases.DeleteCredit;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.GetCredits;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.OperationCommand;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.PayCredit;
+import com.pivot.banking.credit.application.port.in.CreditUseCases.ScanOverdueCredits;
 import com.pivot.banking.credit.application.port.in.CreditUseCases.UpdateCredit;
 import com.pivot.banking.credit.domain.CreditFilter;
 import com.pivot.banking.credit.domain.CreditStatus;
@@ -26,6 +28,8 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -36,7 +40,10 @@ import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.MediaType;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.test.web.reactive.server.WebTestClient;
+import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 @ExtendWith(MockitoExtension.class)
@@ -49,11 +56,12 @@ class CreditControllerTest {
   @Mock private UpdateCredit updateCredit;
   @Mock private DeleteCredit deleteCredit;
   @Mock private PayCredit payCredit;
+  @Mock private ScanOverdueCredits scanOverdueCredits;
   @Spy private CreditRestMapper mapper = new CreditRestMapper();
 
   @InjectMocks
   private CreditController controller =
-      new CreditController(null, null, null, null, null, new CreditRestMapper(), 0, 20);
+      new CreditController(null, null, null, null, null, null, new CreditRestMapper(), 0, 20);
 
   private WebTestClient webTestClient;
 
@@ -61,7 +69,15 @@ class CreditControllerTest {
   void setUp() {
     controller =
         new CreditController(
-            createCredit, getCredits, updateCredit, deleteCredit, payCredit, mapper, 0, 20);
+            createCredit,
+            getCredits,
+            updateCredit,
+            deleteCredit,
+            payCredit,
+            scanOverdueCredits,
+            mapper,
+            0,
+            20);
     webTestClient =
         WebTestClient.bindToController(controller)
             .controllerAdvice(new CreditExceptionHandler())
@@ -229,9 +245,10 @@ class CreditControllerTest {
   }
 
   @Test
-  void paysCreditAndReturnsReceipt() {
+  void paysCreditAndReturnsReceiptForGatewayPayer() {
     // Arrange
     UUID id = UUID.randomUUID();
+    UUID payerId = UUID.randomUUID();
     var receipt =
         new MovementReceipt(
             "movement-1",
@@ -246,6 +263,7 @@ class CreditControllerTest {
             .post()
             .uri(URI + "/{id}/payments", id)
             .header("X-Correlation-ID", "credit-payment-1")
+            .header("X-Customer-Id", payerId.toString())
             .contentType(MediaType.APPLICATION_JSON)
             .bodyValue("{\"amount\":100.00,\"currency\":\"PEN\",\"description\":\"Payment\"}")
             .exchange();
@@ -264,8 +282,77 @@ class CreditControllerTest {
     var captor = ArgumentCaptor.forClass(OperationCommand.class);
     verify(payCredit).pay(captor.capture());
     assertEquals(id, captor.getValue().creditId());
+    assertEquals(payerId, captor.getValue().payerCustomerId());
     assertEquals("Payment", captor.getValue().description());
     assertEquals("credit-payment-1", captor.getValue().correlationId());
+  }
+
+  @Test
+  void rejectsCreditPaymentWithoutPayerHeader() {
+    // Arrange
+    UUID id = UUID.randomUUID();
+
+    // Act
+    var response =
+        webTestClient
+            .post()
+            .uri(URI + "/{id}/payments", id)
+            .contentType(MediaType.APPLICATION_JSON)
+            .bodyValue("{\"amount\":100.00,\"currency\":\"PEN\"}")
+            .exchange();
+
+    // Assert
+    response.expectStatus().isBadRequest();
+    verify(payCredit, never()).pay(any());
+  }
+
+  @Test
+  void rejectsCreditPaymentWithMalformedPayerHeader() {
+    // Arrange
+    UUID id = UUID.randomUUID();
+
+    // Act
+    var response =
+        webTestClient
+            .post()
+            .uri(URI + "/{id}/payments", id)
+            .header("X-Customer-Id", "not-a-uuid")
+            .contentType(MediaType.APPLICATION_JSON)
+            .bodyValue("{\"amount\":100.00,\"currency\":\"PEN\"}")
+            .exchange();
+
+    // Assert
+    response.expectStatus().isBadRequest();
+    verify(payCredit, never()).pay(any());
+  }
+
+  @Test
+  void parsesPayerHeaderFromExchangeAndRejectsInvalidValues() {
+    // Arrange
+    UUID id = UUID.randomUUID();
+    UUID payerId = UUID.randomUUID();
+    var valid =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post(URI + "/" + id + "/payments")
+                .header("X-Customer-Id", payerId.toString()));
+    var missing =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post(URI + "/" + id + "/payments"));
+    var malformed =
+        MockServerWebExchange.from(
+            MockServerHttpRequest.post(URI + "/" + id + "/payments")
+                .header("X-Customer-Id", "invalid"));
+
+    // Act
+    var parsed = controller.payCredit(id, Mono.empty(), valid);
+
+    // Assert
+    StepVerifier.create(parsed).verifyComplete();
+    assertThrows(
+        IllegalArgumentException.class, () -> controller.payCredit(id, Mono.empty(), missing));
+    assertThrows(
+        IllegalArgumentException.class, () -> controller.payCredit(id, Mono.empty(), malformed));
+    verify(payCredit, never()).pay(any());
   }
 
   @Test
@@ -292,6 +379,7 @@ class CreditControllerTest {
         webTestClient
             .post()
             .uri(URI + "/{id}/payments", id)
+            .header("X-Customer-Id", UUID.randomUUID().toString())
             .contentType(MediaType.APPLICATION_JSON)
             .bodyValue("{\"amount\":100.00,\"currency\":\"pen\"}")
             .exchange();
@@ -320,6 +408,44 @@ class CreditControllerTest {
     StepVerifier.create(result)
         .assertNext(response -> StepVerifier.create(response.getBody()).verifyComplete())
         .verifyComplete();
+  }
+
+  @Test
+  void scansOverdueCreditsAndReturnsTheirEvents() {
+    // Arrange
+    UUID customerId = UUID.randomUUID();
+    UUID creditId = UUID.randomUUID();
+    Instant dueDate = Instant.parse("2026-01-01T00:00:00Z");
+    var event =
+        new com.pivot.banking.credit.domain.OverdueEvent(
+            customerId,
+            creditId,
+            new Money(new BigDecimal("150.00"), "PEN"),
+            dueDate,
+            dueDate.plus(31, ChronoUnit.DAYS));
+    when(scanOverdueCredits.scanOverdueCredits()).thenReturn(Single.just(List.of(event)));
+
+    // Act
+    var response = webTestClient.post().uri(URI + "/overdue-scan").exchange();
+
+    // Assert
+    response
+        .expectStatus()
+        .isOk()
+        .expectBody()
+        .jsonPath("$[0].customerId")
+        .isEqualTo(customerId.toString())
+        .jsonPath("$[0].creditId")
+        .isEqualTo(creditId.toString())
+        .jsonPath("$[0].amount")
+        .isEqualTo(150.00)
+        .jsonPath("$[0].currency")
+        .isEqualTo("PEN")
+        .jsonPath("$[0].dueDate")
+        .isEqualTo("2026-01-01T00:00:00Z")
+        .jsonPath("$[0].detectedAt")
+        .isEqualTo("2026-02-01T00:00:00Z");
+    verify(scanOverdueCredits).scanOverdueCredits();
   }
 
   private com.pivot.banking.credit.domain.Credit credit(CreditStatus status) {

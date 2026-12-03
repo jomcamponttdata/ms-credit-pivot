@@ -6,10 +6,12 @@ import com.pivot.banking.credit.domain.CreditFilter;
 import com.pivot.banking.credit.domain.CreditType;
 import com.pivot.banking.credit.domain.Money;
 import com.pivot.banking.credit.domain.MovementReceipt;
+import com.pivot.banking.credit.domain.OverdueEvent;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import java.math.BigDecimal;
+import java.util.List;
 import java.util.UUID;
 
 /** Inbound contracts for credit management. */
@@ -33,11 +35,19 @@ public final class CreditUseCases {
   /** Editable credit fields. */
   public record UpdateCreditCommand(BigDecimal approvedAmount, BigDecimal interestRate) {}
 
-  /** Data required by a credit payment. */
+  /** Data required by a credit payment, including the authenticated third-party payer. */
   public record OperationCommand(
-      UUID creditId, Money amount, String description, String correlationId) {
+      UUID creditId,
+      Money amount,
+      String description,
+      String correlationId,
+      UUID payerCustomerId) {
+    public OperationCommand(UUID creditId, Money amount, String description, String correlationId) {
+      this(creditId, amount, description, correlationId, null);
+    }
+
     public OperationCommand(UUID creditId, Money amount, String description) {
-      this(creditId, amount, description, null);
+      this(creditId, amount, description, null, null);
     }
   }
 
@@ -68,5 +78,11 @@ public final class CreditUseCases {
   /** Pays an outstanding credit balance. */
   public interface PayCredit {
     Single<MovementReceipt> pay(OperationCommand command);
+  }
+
+  /** Detects overdue credits and publishes an event for each one. */
+  public interface ScanOverdueCredits {
+    /** Detects every overdue credit, publishes its event and returns the published events. */
+    Single<List<OverdueEvent>> scanOverdueCredits();
   }
 }

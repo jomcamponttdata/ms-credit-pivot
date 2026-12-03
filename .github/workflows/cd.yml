@@ -1,0 +1,139 @@
+name: CD
+
+on:
+  push:
+    branches:
+      - master
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cd-credit-service-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Build and push OCI image
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Package executable jar
+        run: ./mvnw -B -ntp clean package -DskipTests
+
+      - name: Compute image tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${GITHUB_SHA::12}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Podman
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq podman
+
+      - name: Build image
+        run: podman build -t "${IMAGE}:${{ steps.meta.outputs.tag }}" -t "${IMAGE}:latest" .
+
+      - name: Push image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          podman push "${IMAGE}:${{ steps.meta.outputs.tag }}"
+          podman push "${IMAGE}:latest"
+
+  deploy-dev:
+    name: Deploy to dev
+    needs: image
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dev
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.30.0
+
+      - name: Configure kubeconfig
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBE_CONFIG" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Apply manifest with built image
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}:${{ needs.image.outputs.tag }}
+          NAMESPACE: banking-dev
+          VAULT_ROLE: credit-service-banking-dev
+        run: |
+          sed -e "s|image: REPLACE_ME|image: ${IMAGE_REF}|g" -e "s|REPLACE_ROLE|${VAULT_ROLE}|g" k8s/deployment.yaml > /tmp/deployment.yaml
+          kubectl apply -n "${NAMESPACE}" -f /tmp/deployment.yaml
+          kubectl rollout status -n "${NAMESPACE}" deployment/credit-service --timeout=180s
+
+  deploy-cert:
+    name: Deploy to cert
+    needs:
+      - image
+      - deploy-dev
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: cert
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.30.0
+
+      - name: Configure kubeconfig
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBE_CONFIG" | base64 -d > "$HOME/.kube/config"
+          chmod 600 "$HOME/.kube/config"
+
+      - name: Apply manifest with built image
+        env:
+          IMAGE_REF: ${{ env.IMAGE }}:${{ needs.image.outputs.tag }}
+          NAMESPACE: banking-cert
+          VAULT_ROLE: credit-service-banking-cert
+        run: |
+          sed -e "s|image: REPLACE_ME|image: ${IMAGE_REF}|g" -e "s|REPLACE_ROLE|${VAULT_ROLE}|g" k8s/deployment.yaml > /tmp/deployment.yaml
+          kubectl apply -n "${NAMESPACE}" -f /tmp/deployment.yaml
+          kubectl rollout status -n "${NAMESPACE}" deployment/credit-service --timeout=180s

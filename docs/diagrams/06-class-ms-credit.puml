@@ -1,5 +1,5 @@
-@startuml 06-class-credit-service
-title credit-service - Diagrama de clases (hexagonal + Strategy)
+@startuml 06-class-ms-credit
+title ms-credit - Diagrama de clases (hexagonal + Strategy)
 
 skinparam classAttributeIconSize 0
 skinparam shadowing false
